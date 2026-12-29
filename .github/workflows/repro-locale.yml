@@ -1,0 +1,44 @@
+name: Validate locale on upstream
+on:
+  push:
+    branches: ['checks/repro-locale']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c5bf3c9af7498dd38ffc0cf74b3c244208d42ea6
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python --version
+      - name: Reproduce on unmodified upstream
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          import subprocess
+          import sys
+          from tempfile import TemporaryDirectory
+
+          print("source package version:", json.loads(Path("cli/package.json").read_text())["version"])
+          script = "src/ui-ux-pro-max/scripts/search.py"
+          cases = [("pa-Arab", []), ("ar-Latn", []), ("az-Arab-IR", []), ("ar-SA", []), ("zh-Hant", []),
+                   ("pa-Arab", ["--direction", "ltr"]), ("ar-Latn", ["--ui-direction", "rtl"])]
+          pairs = []
+          for tag, extra in cases:
+              with TemporaryDirectory() as folder:
+                  command = [sys.executable, script, "clinic", "--design-system", "--preview", "--json",
+                             "--output-dir", folder, "--lang", tag, *extra]
+                  result = json.loads(subprocess.check_output(command, text=True, encoding="utf-8"))
+                  direction = result["design_system"]["direction"]
+                  html = Path(result["preview"]["preview_file"]).read_text(encoding="utf-8").splitlines()[1]
+                  print(tag, extra, "->", direction, html)
+                  pairs.append((direction, "rtl" if 'dir="rtl"' in html else "ltr"))
+          assert pairs == [["ltr","ltr"],["rtl","rtl"],["ltr","ltr"],["rtl","rtl"],["ltr","ltr"],["ltr","ltr"],["rtl","rtl"]], pairs
+          PY
