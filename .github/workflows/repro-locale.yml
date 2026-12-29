@@ -39,6 +39,6 @@ jobs:
                   direction = result["design_system"]["direction"]
                   html = Path(result["preview"]["preview_file"]).read_text(encoding="utf-8").splitlines()[1]
                   print(tag, extra, "->", direction, html)
-                  pairs.append((direction, "rtl" if 'dir="rtl"' in html else "ltr"))
+                  pairs.append([direction, "rtl" if 'dir="rtl"' in html else "ltr"])
           assert pairs == [["ltr","ltr"],["rtl","rtl"],["ltr","ltr"],["rtl","rtl"],["ltr","ltr"],["ltr","ltr"],["rtl","rtl"]], pairs
           PY
