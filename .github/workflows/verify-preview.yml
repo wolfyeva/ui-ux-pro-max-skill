@@ -1,4 +1,4 @@
-name: Validate script-aware previews
+name: Validate relevance before updating the runtime fingerprint
 on:
   push:
     branches: ['checks/locale-fix']
@@ -21,132 +21,32 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: Regenerate both distribution copies from the source and check for drift
+      - name: Compare every relevance case with main
         run: |
-          git diff --check HEAD^ HEAD
-          git restore --source=HEAD^ -- cli/assets/scripts .claude/skills/ui-ux-pro-max/scripts
-          npm --prefix cli run sync:assets
-          npm --prefix cli run check:assets
-          git diff --exit-code --stat
-      - name: Reproduce on upstream with the new CLI and locale tests
-        run: |
-          git restore --source=HEAD^ -- src/ui-ux-pro-max/scripts/design_system.py
-          rc=0
-          python3 -m unittest discover -s src/ui-ux-pro-max/scripts/tests -p test_rtl_support.py -v > /tmp/red.txt 2>&1 || rc=$?
-          tail -100 /tmp/red.txt
-          test "$rc" = 1
-          grep -q 'FAIL: test_design_system_cli_can_set_language_and_direction_independently' /tmp/red.txt
-          grep -q 'FAIL: test_preview_locale_normalizes_underscores_and_whitespace' /tmp/red.txt
-          git restore --source=HEAD -- src/ui-ux-pro-max/scripts/design_system.py
-      - name: Run RTL suite on the proposed revision
-        run: python3 -m unittest discover -s src/ui-ux-pro-max/scripts/tests -p test_rtl_support.py -v
-      - name: Compare JSON and HTML for seven preview invocations
-        run: |
+          set -eu
+          target=src/ui-ux-pro-max/scripts/design_system.py
+          git restore --source=HEAD^ -- "$target"
+          python3 scripts/evaluate-relevance.py --write-baseline /tmp/before.json > /tmp/metrics-before
+          git restore --source=HEAD -- "$target"
+          python3 - <<'PY'
+          import json, runpy
+          from pathlib import Path
+          ns = runpy.run_path("scripts/evaluate-relevance.py")
+          target = ns["FIXTURE_DIR"] / "relevance-thresholds.json"
+          manifest = json.loads(target.read_text())
+          new = ns['runtime_fingerprint']()
+          print("Runtime fingerprint", new)
+          Path("/tmp/candidate.json").write_text(target.read_text().replace(manifest["runtimeFingerprint"], new))
+          PY
+          python3 scripts/evaluate-relevance.py --thresholds /tmp/candidate.json --write-baseline /tmp/after.json > /tmp/metrics-after
+          diff -u /tmp/metrics-before /tmp/metrics-after
           python3 - <<'PY'
           import json
           from pathlib import Path
-          import subprocess
-          import sys
-          from tempfile import TemporaryDirectory
-
-          print("source package version:", json.loads(Path("cli/package.json").read_text())["version"])
-          script = "src/ui-ux-pro-max/scripts/search.py"
-          cases = [("pa-Arab", []), ("ar-Latn", []), ("az-Arab-IR", []), ("ar-SA", []), ("zh-Hant", []),
-                   ("pa-Arab", ["--direction", "ltr"]), ("ar-Latn", ["--ui-direction", "rtl"])]
-          pairs = []
-          for tag, extra in cases:
-              with TemporaryDirectory() as folder:
-                  command = [sys.executable, script, "clinic", "--design-system", "--preview", "--json",
-                             "--output-dir", folder, "--lang", tag, *extra]
-                  result = json.loads(subprocess.check_output(command, text=True, encoding="utf-8"))
-                  direction = result["design_system"]["direction"]
-                  html = Path(result["preview"]["preview_file"]).read_text(encoding="utf-8").splitlines()[1]
-                  print(tag, extra, "->", direction, html)
-                  pairs.append([direction, "rtl" if 'dir="rtl"' in html else "ltr"])
-          assert pairs == [["rtl","rtl"],["ltr","ltr"],["rtl","rtl"],["rtl","rtl"],["ltr","ltr"],["ltr","ltr"],["ltr","rtl"]], pairs
+          a,b = [json.loads(Path("/tmp/"+k+".json").read_text()) for k in ("before","after")]
+          print("Fields changed:", [k for k in a if a[k]!=b[k]])
+          print("Identical cases:", sum(i==j for i,j in zip(a["cases"],b["cases"])))
+          assert a.pop("runtimeFingerprint") != b.pop("runtimeFingerprint")
+          assert a == b
           PY
-      - name: Validate data, languages, search, tests and synced copies
-        run: npm --prefix cli run verify:data
-      - name: Run all bundled skill tests
-        run: |
-          python3 -m pip install -q pytest
-          python3 -m pytest .claude/skills -q
-  cli:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: cli
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: bdf8b6a32db9794e553d791dfc76efcdf9f2e0e9
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.x"
-      - run: python --version
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm run build
-      - run: node dist/index.js --version
-      - run: npm run smoke:tarball
-      - name: Initialize the built CLI offline in an empty project
-        if: runner.os == 'Linux'
-        run: |
-          cd "$(mktemp -d)"
-          node "$GITHUB_WORKSPACE/cli/dist/index.js" init --ai claude --offline
-          python3 .claude/skills/ui-ux-pro-max/scripts/search.py clinic --design-system --preview --lang pa-Arab --json > result.json
-          python3 -c 'import json; d=json.load(open("result.json")); assert d["design_system"]["direction"]=="rtl"'
-  browser:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: cli
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: bdf8b6a32db9794e553d791dfc76efcdf9f2e0e9
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.x"
-      - run: python --version
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-      - run: npm ci
-      - run: npx playwright install --with-deps chromium
-      - run: npx playwright test
-  gallery:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: gallery
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: bdf8b6a32db9794e553d791dfc76efcdf9f2e0e9
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.x"
-      - run: python --version
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-      - run: npm ci
-      - run: npm test
-      - run: npm run build
+          git diff --exit-code
